@@ -10,87 +10,175 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: sharkbabyclient-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
+    name: Build Fabric Client
     runs-on: ubuntu-latest
+    timeout-minutes: 30
 
     steps:
+      # 1. Checkout repository
       - name: Checkout source
         uses: actions/checkout@v4
 
+      # 2. Extract ZIP and locate project
       - name: Extract ZIP and locate project
         shell: bash
         run: |
-          ZIP=$(find . -maxdepth 1 -name "SharkBabyClient*.zip" | head -n 1)
+          set -e
+
+          ZIP=$(find . -maxdepth 1 -type f \
+            -iname "SharkBabyClient*.zip" -print -quit)
 
           if [ -n "$ZIP" ]; then
-            unzip -o "$ZIP"
+            echo "Extracting: $ZIP"
+            unzip -o "$ZIP" -d .
+          else
+            echo "No ZIP found. Using repository source."
           fi
 
-          FOUND_DIR=$(find . -maxdepth 4 \
-            \( -name settings.gradle -o -name settings.gradle.kts \) \
-            -printf '%h\n' | head -n 1)
+          PROJECT=""
 
-          if [ -z "$FOUND_DIR" ]; then
-            echo "settings.gradle not found!"
+          while IFS= read -r SETTINGS; do
+            DIR=$(dirname "$SETTINGS")
+
+            if [ -f "$DIR/build.gradle" ] || \
+               [ -f "$DIR/build.gradle.kts" ]; then
+              PROJECT="$DIR"
+              break
+            fi
+          done < <(
+            find . -maxdepth 5 -type f \
+              \( -name "settings.gradle" \
+              -o -name "settings.gradle.kts" \)
+          )
+
+          if [ -z "$PROJECT" ]; then
+            echo "::error::Gradle project not found!"
             exit 1
           fi
 
-          echo "PROJECT_DIR=$FOUND_DIR" >> "$GITHUB_ENV"
+          echo "PROJECT_DIR=$PROJECT" >> "$GITHUB_ENV"
 
+          echo "Project directory: $PROJECT"
+          ls -la "$PROJECT"
+
+      # 3. Setup Java 21
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: "21"
 
+      # 4. Setup Gradle
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.14.3"
 
-      - name: Grant Gradle permission
+      # 5. Check build environment
+      - name: Check build environment
         working-directory: ${{ env.PROJECT_DIR }}
-        run: chmod +x gradlew
-
-      - name: Build mod JAR
-        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
           java -version
-          ./gradlew --version
-          ./gradlew clean build --no-daemon --stacktrace
+          gradle --version
+
+          if [ -f "gradle/wrapper/gradle-wrapper.properties" ] \
+            && [ -f "gradlew" ]; then
+            echo "Gradle Wrapper detected."
+            chmod +x gradlew
+            ./gradlew --version
+          else
+            echo "Gradle Wrapper unavailable."
+            echo "Using installed Gradle."
+          fi
+
+      # 6. Build Fabric mod
+      - name: Build SharkBabyClient
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -o pipefail
+
+          if [ -f "./gradlew" ] && \
+             [ -f "gradle/wrapper/gradle-wrapper.properties" ]; then
+            chmod +x ./gradlew
+            ./gradlew clean build \
+              --no-daemon \
+              --stacktrace \
+              --console=plain
+          else
+            gradle clean build \
+              --no-daemon \
+              --stacktrace \
+              --console=plain
+          fi
+
+      # 7. Collect JAR
+      - name: Collect JAR files
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -e
 
           mkdir -p dist
 
-          find build/libs -maxdepth 1 -name "*.jar" \
+          find build/libs -maxdepth 1 -type f \
+            -name "*.jar" \
             ! -name "*-sources.jar" \
             ! -name "*-dev.jar" \
             ! -name "*-javadoc.jar" \
             -exec cp {} dist/ \;
 
-          test -n "$(find dist -name '*.jar' -print -quit)"
+          if ! find dist -maxdepth 1 -name "*.jar" \
+            -print -quit | grep -q .; then
+            echo "::error::No release JAR found!"
+            exit 1
+          fi
 
+          echo "Generated JAR files:"
           ls -lh dist/
 
-      - name: Verify mod metadata
+      # 8. Verify Fabric metadata
+      - name: Verify JAR metadata
         working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
         run: |
-          JAR=$(find dist -name "*.jar" | head -n 1)
+          set -e
 
-          unzip -l "$JAR" | grep -E \
-            "fabric.mod.json|sharkbabyclient.mixins.json"
+          for JAR in dist/*.jar; do
+            echo "Checking: $JAR"
 
+            if ! unzip -Z1 "$JAR" | grep -qx "fabric.mod.json"; then
+              echo "::error::fabric.mod.json missing!"
+              exit 1
+            fi
+
+            echo "Fabric metadata verified."
+          done
+
+      # 9. Upload release JAR
       - name: Upload SharkBabyClient JAR
         uses: actions/upload-artifact@v4
         with:
           name: SharkBabyClient-jar
           path: ${{ env.PROJECT_DIR }}/dist/*.jar
           if-no-files-found: error
+          retention-days: 14
 
+      # 10. Upload reports if failed
       - name: Upload build reports
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: build-reports
+          name: SharkBabyClient-build-reports
           path: |
-            ${{ env.PROJECT_DIR }}/build/reports
-            ${{ env.PROJECT_DIR }}/build/tmp
+            ${{ env.PROJECT_DIR }}/build/reports/
+            ${{ env.PROJECT_DIR }}/build/tmp/
           if-no-files-found: ignore
+          retention-days: 7
